@@ -229,11 +229,9 @@ class MainActivity : Activity() {
         } ?: return null
 
         val screen = resources.displayMetrics
-        val targetWidth = minOf(screen.widthPixels * 3, 5000)
-        val targetHeight = minOf(screen.heightPixels * 3, 7000)
+        val targetLongestSide = minOf(maxOf(screen.widthPixels, screen.heightPixels) * 3, 6000)
         var sample = 1
-        while (bounds.outWidth / (sample * 2) >= targetWidth &&
-            bounds.outHeight / (sample * 2) >= targetHeight) {
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= targetLongestSide) {
             sample *= 2
         }
         val options = BitmapFactory.Options().apply {
