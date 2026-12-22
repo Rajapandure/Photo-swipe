@@ -1,0 +1,298 @@
+package com.raja.photoswipe
+
+import android.Manifest
+import android.app.Activity
+import android.content.ContentUris
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Size
+import android.view.Gravity
+import android.view.MotionEvent
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.abs
+
+class MainActivity : Activity() {
+    private val photos = mutableListOf<Uri>()
+    private val marked = mutableSetOf<Uri>()
+    private val history = mutableListOf<Uri>()
+    private var index = 0
+
+    private lateinit var status: TextView
+    private lateinit var photoView: ImageView
+    private lateinit var deleteButton: Button
+    private lateinit var emptyMessage: TextView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildScreen()
+        requestPhotoAccessIfNeeded()
+    }
+
+    private fun buildScreen() {
+        status = TextView(this).apply {
+            textSize = 17f
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(35, 40, 48))
+            setPadding(8, 16, 8, 12)
+        }
+
+        photoView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.rgb(245, 246, 248))
+            contentDescription = "Photo being reviewed"
+        }
+
+        emptyMessage = TextView(this).apply {
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(Color.DKGRAY)
+            text = "Your photos will appear here."
+        }
+
+        val keepButton = makeButton("←  Keep") { choose(delete = false) }
+        val undoButton = makeButton("Undo") { undo() }
+        val markButton = makeButton("Delete  →") { choose(delete = true) }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            val params = LinearLayout.LayoutParams(0, dp(54), 1f).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+            addView(keepButton, params)
+            addView(undoButton, params)
+            addView(markButton, params)
+        }
+
+        deleteButton = makeButton("Delete marked (0)") { confirmDelete() }.apply {
+            isEnabled = false
+        }
+
+        val help = TextView(this).apply {
+            text = "Swipe left to keep  •  Swipe right to mark for deletion"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(Color.GRAY)
+            setPadding(4, 10, 4, 8)
+        }
+
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(14))
+            setBackgroundColor(Color.WHITE)
+            addView(status, LinearLayout.LayoutParams(-1, dp(48)))
+            addView(photoView, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(emptyMessage, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(help)
+            addView(actions)
+            addView(deleteButton, LinearLayout.LayoutParams(-1, dp(54)).apply {
+                topMargin = dp(8)
+            })
+        }
+
+        setContentView(FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(column)
+        })
+        setupSwipe()
+    }
+
+    private fun requestPhotoAccessIfNeeded() {
+        val permissions = when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+
+        val alreadyAllowed = permissions.any {
+            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (alreadyAllowed) {
+            loadPhotos()
+        } else {
+            requestPermissions(permissions, REQUEST_PHOTOS)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_PHOTOS) {
+            val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+            if (granted) loadPhotos() else showNoAccess()
+        }
+    }
+
+    private fun loadPhotos() {
+        photos.clear()
+        val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(MediaStore.Images.Media._ID)
+        contentResolver.query(
+            collection,
+            projection,
+            null,
+            null,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            while (cursor.moveToNext()) {
+                photos.add(ContentUris.withAppendedId(collection, cursor.getLong(idColumn)))
+            }
+        }
+
+        index = 0
+        history.clear()
+        marked.clear()
+        showCurrentPhoto()
+    }
+
+    private fun showCurrentPhoto() {
+        photoView.animate().cancel()
+        photoView.translationX = 0f
+        photoView.rotation = 0f
+        photoView.setImageDrawable(null)
+        deleteButton.text = "Delete marked (${marked.size})"
+        deleteButton.isEnabled = marked.isNotEmpty()
+
+        val uri = photos.getOrNull(index)
+        if (uri == null) {
+            status.text = if (photos.isEmpty()) "No photos found" else "All photos reviewed"
+            emptyMessage.text = if (photos.isEmpty()) {
+                "No accessible photos found. Check photo permission in Settings."
+            } else {
+                "You're all caught up.\n\nYou marked ${marked.size} photo(s) for deletion."
+            }
+            emptyMessage.visibility = android.view.View.VISIBLE
+            photoView.visibility = android.view.View.INVISIBLE
+            return
+        }
+
+        emptyMessage.visibility = android.view.View.GONE
+        photoView.visibility = android.view.View.VISIBLE
+        status.text = "${index + 1} of ${photos.size}     •     ${marked.size} marked"
+
+        Thread {
+            val bitmap = runCatching {
+                contentResolver.loadThumbnail(uri, Size(1200, 1600), null)
+            }.getOrNull()
+            runOnUiThread {
+                if (photos.getOrNull(index) == uri) {
+                    if (bitmap != null) photoView.setImageBitmap(bitmap)
+                    else status.text = "${index + 1} of ${photos.size} • Unable to preview photo"
+                }
+            }
+        }.start()
+    }
+
+    private fun choose(delete: Boolean) {
+        val uri = photos.getOrNull(index) ?: return
+        if (delete) marked.add(uri) else marked.remove(uri)
+        history.add(uri)
+        index++
+        showCurrentPhoto()
+    }
+
+    private fun undo() {
+        val last = history.removeLastOrNull() ?: return
+        marked.remove(last)
+        index = (index - 1).coerceAtLeast(0)
+        showCurrentPhoto()
+    }
+
+    private fun setupSwipe() {
+        var startX = 0f
+        var startY = 0f
+        photoView.setOnTouchListener { view, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX
+                    startY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - startX
+                    view.translationX = dx
+                    view.rotation = (dx / 40f).coerceIn(-12f, 12f)
+                    status.text = if (dx > 0) "Mark for deletion →" else "← Keep"
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = event.rawX - startX
+                    val dy = event.rawY - startY
+                    if (abs(dx) > view.width / 4 && abs(dx) > abs(dy)) {
+                        choose(delete = dx > 0)
+                    } else {
+                        showCurrentPhoto()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    showCurrentPhoto()
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    private fun confirmDelete() {
+        if (marked.isEmpty()) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Toast.makeText(this, "Deletion confirmation requires Android 11 or newer.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val request = MediaStore.createDeleteRequest(contentResolver, marked.toList())
+        try {
+            startIntentSenderForResult(request.intentSender, REQUEST_DELETE, null, 0, 0, 0)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not open Android delete confirmation.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("Deprecated by Android; retained for MediaStore delete confirmation result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_DELETE && resultCode == RESULT_OK) {
+            Toast.makeText(this, "Selected photos deleted.", Toast.LENGTH_SHORT).show()
+            loadPhotos()
+        }
+    }
+
+    private fun showNoAccess() {
+        status.text = "Photo access required"
+        emptyMessage.text = "Allow photo access to use Photo Swipe. You can change this in Android Settings."
+        emptyMessage.visibility = android.view.View.VISIBLE
+        photoView.visibility = android.view.View.INVISIBLE
+    }
+
+    private fun makeButton(label: String, action: () -> Unit) =
+        Button(this).apply {
+            text = label
+            textSize = 13f
+            isAllCaps = false
+            setOnClickListener { action() }
+        }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val REQUEST_PHOTOS = 100
+        private const val REQUEST_DELETE = 200
+    }
+}
