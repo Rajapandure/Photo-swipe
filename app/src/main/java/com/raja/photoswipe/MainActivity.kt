@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.ContentUris
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -12,6 +13,7 @@ import android.provider.MediaStore
 import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -25,6 +27,11 @@ class MainActivity : Activity() {
     private val marked = mutableSetOf<Uri>()
     private val history = mutableListOf<Uri>()
     private var index = 0
+    private var zoomFactor = 1f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var pinchInProgress = false
+    private lateinit var scaleDetector: ScaleGestureDetector
 
     private lateinit var status: TextView
     private lateinit var photoView: ImageView
@@ -47,6 +54,7 @@ class MainActivity : Activity() {
 
         photoView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
             setBackgroundColor(Color.rgb(245, 246, 248))
             contentDescription = "Photo being reviewed"
         }
@@ -164,7 +172,7 @@ class MainActivity : Activity() {
 
     private fun showCurrentPhoto() {
         photoView.animate().cancel()
-        photoView.translationX = 0f
+        resetZoom()
         photoView.rotation = 0f
         photoView.setImageDrawable(null)
         deleteButton.text = "Delete marked (${marked.size})"
@@ -188,9 +196,8 @@ class MainActivity : Activity() {
         status.text = "${index + 1} of ${photos.size}     •     ${marked.size} marked"
 
         Thread {
-            val bitmap = runCatching {
-                contentResolver.loadThumbnail(uri, Size(1200, 1600), null)
-            }.getOrNull()
+            // Decode a larger image than a gallery thumbnail for crisp previews and zoom.
+            val bitmap = runCatching { decodeHighResolution(uri) }.getOrNull()
             runOnUiThread {
                 if (photos.getOrNull(index) == uri) {
                     if (bitmap != null) photoView.setImageBitmap(bitmap)
@@ -215,35 +222,111 @@ class MainActivity : Activity() {
         showCurrentPhoto()
     }
 
+    private fun decodeHighResolution(uri: Uri): android.graphics.Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        } ?: return null
+
+        val screen = resources.displayMetrics
+        val targetWidth = minOf(screen.widthPixels * 3, 5000)
+        val targetHeight = minOf(screen.heightPixels * 3, 7000)
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= targetWidth &&
+            bounds.outHeight / (sample * 2) >= targetHeight) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        return contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        }
+    }
+
+    private fun resetZoom() {
+        zoomFactor = 1f
+        photoView.scaleX = 1f
+        photoView.scaleY = 1f
+        photoView.translationX = 0f
+        photoView.translationY = 0f
+        photoView.pivotX = photoView.width / 2f
+        photoView.pivotY = photoView.height / 2f
+    }
+
     private fun setupSwipe() {
-        var startX = 0f
-        var startY = 0f
+        scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                pinchInProgress = true
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                zoomFactor = (zoomFactor * detector.scaleFactor).coerceIn(1f, 5f)
+                photoView.pivotX = detector.focusX
+                photoView.pivotY = detector.focusY
+                photoView.scaleX = zoomFactor
+                photoView.scaleY = zoomFactor
+                status.text = "Zoom " + String.format("%.1f", zoomFactor) + "×  •  Pinch to zoom"
+                return true
+            }
+        })
+
         photoView.setOnTouchListener { view, event ->
-            when (event.action) {
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = event.rawX
-                    startY = event.rawY
+                    lastTouchX = event.rawX
+                    lastTouchY = event.rawY
+                    pinchInProgress = false
+                    true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    pinchInProgress = true
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - startX
-                    view.translationX = dx
-                    view.rotation = (dx / 40f).coerceIn(-12f, 12f)
-                    status.text = if (dx > 0) "Mark for deletion →" else "← Keep"
+                    if (event.pointerCount > 1 || scaleDetector.isInProgress || pinchInProgress) {
+                        true
+                    } else if (zoomFactor > 1.01f) {
+                        val dx = event.rawX - lastTouchX
+                        val dy = event.rawY - lastTouchY
+                        view.translationX += dx
+                        view.translationY += dy
+                        lastTouchX = event.rawX
+                        lastTouchY = event.rawY
+                        true
+                    } else {
+                        val dx = event.rawX - lastTouchX
+                        view.translationX = dx
+                        view.rotation = (dx / 40f).coerceIn(-12f, 12f)
+                        status.text = if (dx > 0) "Mark for deletion →" else "← Keep"
+                        true
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    pinchInProgress = true
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    val dx = event.rawX - startX
-                    val dy = event.rawY - startY
-                    if (abs(dx) > view.width / 4 && abs(dx) > abs(dy)) {
-                        choose(delete = dx > 0)
+                    if (pinchInProgress || zoomFactor > 1.01f) {
+                        pinchInProgress = false
+                        true
                     } else {
-                        showCurrentPhoto()
+                        val dx = event.rawX - lastTouchX
+                        val dy = event.rawY - lastTouchY
+                        if (abs(dx) > view.width / 4 && abs(dx) > abs(dy)) {
+                            choose(delete = dx > 0)
+                        } else {
+                            showCurrentPhoto()
+                        }
+                        true
                     }
-                    true
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    showCurrentPhoto()
+                    pinchInProgress = false
+                    if (zoomFactor <= 1.01f) showCurrentPhoto()
                     true
                 }
                 else -> true
