@@ -26,6 +26,8 @@ class MainActivity : Activity() {
     private val photos = mutableListOf<Uri>()
     private val marked = mutableSetOf<Uri>()
     private val history = mutableListOf<Uri>()
+    // Picker imports are review-only; cloud originals cannot be deleted through MediaStore.
+    private val pickerImported = mutableSetOf<Uri>()
     private var index = 0
     private var zoomFactor = 1f
     private var lastTouchX = 0f
@@ -38,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var deleteButton: Button
     private lateinit var emptyMessage: TextView
     private lateinit var accessButton: Button
+    private lateinit var importButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,6 +73,7 @@ class MainActivity : Activity() {
         accessButton = makeButton("Allow access to all photos") { requestPhotoPermissions() }.apply {
             visibility = android.view.View.GONE
         }
+        importButton = makeButton("Import from Google Photos / cloud") { openPhotoPicker() }
 
         val keepButton = makeButton("←  Keep") { choose(delete = false) }
         val undoButton = makeButton("Undo") { undo() }
@@ -105,6 +109,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
             addView(status, LinearLayout.LayoutParams(-1, dp(48)))
             addView(accessButton, LinearLayout.LayoutParams(-1, dp(46)))
+            addView(importButton, LinearLayout.LayoutParams(-1, dp(46)))
             addView(photoView, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(emptyMessage, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(help)
@@ -180,6 +185,7 @@ class MainActivity : Activity() {
 
     private fun loadPhotos() {
         photos.clear()
+        pickerImported.clear()
         val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val projection = arrayOf(MediaStore.Images.Media._ID)
         contentResolver.query(
@@ -204,6 +210,55 @@ class MainActivity : Activity() {
             accessButton.text = "Allow access to all photos (currently limited)"
         } else {
             accessButton.visibility = android.view.View.GONE
+        }
+    }
+
+    // Android's system Photo Picker can surface cloud media providers (including Google Photos
+    // when supported/configured on the device). Older Android versions use the document picker.
+    private fun openPhotoPicker() {
+        val intent = if (Build.VERSION.SDK_INT >= 33) {
+            Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                type = "image/*"
+                putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 100)
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+        try {
+            startActivityForResult(intent, REQUEST_IMPORT)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Photo picker is not available on this device.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun addPickedPhotos(data: android.content.Intent?) {
+        if (data == null) return
+        val selected = mutableListOf<Uri>()
+        data.data?.let { selected.add(it) }
+        data.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { selected.add(it) }
+        }
+        var added = 0
+        selected.distinct().forEach { uri ->
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (uri !in photos) {
+                photos.add(uri)
+                pickerImported.add(uri)
+                added++
+            }
+        }
+        if (added > 0) {
+            index = (photos.size - added).coerceAtLeast(0)
+            showCurrentPhoto()
+            Toast.makeText(this, "$added photo(s) imported for review", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "No new photos selected", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -372,11 +427,27 @@ class MainActivity : Activity() {
 
     private fun confirmDelete() {
         if (marked.isEmpty()) return
+        // Cloud-provider items cannot be deleted through MediaStore. Remove them from this
+        // review queue only; their originals remain in Google Photos/cloud storage.
+        val cloudItems = marked.filter { it in pickerImported }
+        if (cloudItems.isNotEmpty()) {
+            photos.removeAll(cloudItems.toSet())
+            marked.removeAll(cloudItems.toSet())
+            pickerImported.removeAll(cloudItems.toSet())
+            index = index.coerceAtMost(photos.size)
+        }
+        if (marked.isEmpty()) {
+            showCurrentPhoto()
+            Toast.makeText(this, "Cloud photos removed from review only; originals were not deleted.", Toast.LENGTH_LONG).show()
+            return
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             Toast.makeText(this, "Deletion confirmation requires Android 11 or newer.", Toast.LENGTH_LONG).show()
             return
         }
-        val request = MediaStore.createDeleteRequest(contentResolver, marked.toList())
+        val localMarked = marked.filter { it !in pickerImported }
+        if (localMarked.isEmpty()) return
+        val request = MediaStore.createDeleteRequest(contentResolver, localMarked)
         try {
             startIntentSenderForResult(request.intentSender, REQUEST_DELETE, null, 0, 0, 0)
         } catch (_: Exception) {
@@ -387,8 +458,10 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated by Android; retained for MediaStore delete confirmation result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_DELETE && resultCode == RESULT_OK) {
-            Toast.makeText(this, "Selected photos deleted.", Toast.LENGTH_SHORT).show()
+        if (requestCode == REQUEST_IMPORT && resultCode == RESULT_OK) {
+            addPickedPhotos(data)
+        } else if (requestCode == REQUEST_DELETE && resultCode == RESULT_OK) {
+            Toast.makeText(this, "Selected local photos deleted.", Toast.LENGTH_SHORT).show()
             loadPhotos()
         }
     }
@@ -415,5 +488,6 @@ class MainActivity : Activity() {
     companion object {
         private const val REQUEST_PHOTOS = 100
         private const val REQUEST_DELETE = 200
+        private const val REQUEST_IMPORT = 300
     }
 }
