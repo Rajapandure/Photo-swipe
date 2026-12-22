@@ -187,19 +187,26 @@ class MainActivity : Activity() {
     private fun loadPhotos() {
         photos.clear()
         pickerImported.clear()
-        val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        // VOLUME_EXTERNAL aggregates shared external-storage volumes, including
+        // primary storage and available removable/SD storage.
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
         val projection = arrayOf(MediaStore.Images.Media._ID)
-        contentResolver.query(
-            collection,
-            projection,
-            null,
-            null,
-            "${MediaStore.Images.Media.DATE_ADDED} DESC"
-        )?.use { cursor ->
-            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            while (cursor.moveToNext()) {
-                photos.add(ContentUris.withAppendedId(collection, cursor.getLong(idColumn)))
+        runCatching {
+            contentResolver.query(
+                collection, projection, null, null,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                while (cursor.moveToNext()) {
+                    photos.add(ContentUris.withAppendedId(collection, cursor.getLong(idColumn)))
+                }
             }
+        }.onFailure {
+            Toast.makeText(this, "Could not read device photo storage: ${it.message}", Toast.LENGTH_LONG).show()
         }
 
         index = 0
