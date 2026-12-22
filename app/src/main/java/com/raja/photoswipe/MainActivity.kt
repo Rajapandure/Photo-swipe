@@ -198,6 +198,7 @@ class MainActivity : Activity() {
         Thread {
             // Decode a larger image than a gallery thumbnail for crisp previews and zoom.
             val bitmap = runCatching { decodeHighResolution(uri) }.getOrNull()
+                ?: runCatching { contentResolver.loadThumbnail(uri, Size(1600, 2000), null) }.getOrNull()
             runOnUiThread {
                 if (photos.getOrNull(index) == uri) {
                     if (bitmap != null) photoView.setImageBitmap(bitmap)
