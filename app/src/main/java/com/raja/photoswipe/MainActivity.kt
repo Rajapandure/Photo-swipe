@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var photoView: ImageView
     private lateinit var deleteButton: Button
     private lateinit var emptyMessage: TextView
+    private lateinit var accessButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -64,6 +65,10 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(Color.DKGRAY)
             text = "Your photos will appear here."
+        }
+
+        accessButton = makeButton("Allow access to all photos") { requestPhotoPermissions() }.apply {
+            visibility = android.view.View.GONE
         }
 
         val keepButton = makeButton("←  Keep") { choose(delete = false) }
@@ -99,6 +104,7 @@ class MainActivity : Activity() {
             setPadding(dp(14), dp(10), dp(14), dp(14))
             setBackgroundColor(Color.WHITE)
             addView(status, LinearLayout.LayoutParams(-1, dp(48)))
+            addView(accessButton, LinearLayout.LayoutParams(-1, dp(46)))
             addView(photoView, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(emptyMessage, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(help)
@@ -115,23 +121,45 @@ class MainActivity : Activity() {
         setupSwipe()
     }
 
-    private fun requestPhotoAccessIfNeeded() {
-        val permissions = when {
-            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+    private fun hasFullPhotoAccess(): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasSomePhotoAccess(): Boolean {
+        if (hasFullPhotoAccess()) return true
+        return Build.VERSION.SDK_INT >= 34 &&
+            checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestPhotoPermissions() {
+        val permissions = if (Build.VERSION.SDK_INT >= 34) {
+            arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
             )
-            Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
-            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-
-        val alreadyAllowed = permissions.any {
-            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
-        }
-        if (alreadyAllowed) {
-            loadPhotos()
+        } else if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
         } else {
-            requestPermissions(permissions, REQUEST_PHOTOS)
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        requestPermissions(permissions, REQUEST_PHOTOS)
+    }
+
+    private fun requestPhotoAccessIfNeeded() {
+        if (hasFullPhotoAccess()) {
+            accessButton.visibility = android.view.View.GONE
+            loadPhotos()
+        } else if (hasSomePhotoAccess()) {
+            loadPhotos()
+            accessButton.visibility = android.view.View.VISIBLE
+        } else {
+            requestPhotoPermissions()
         }
     }
 
@@ -143,7 +171,10 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_PHOTOS) {
             val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
-            if (granted) loadPhotos() else showNoAccess()
+            if (granted) {
+                accessButton.visibility = if (hasFullPhotoAccess()) android.view.View.GONE else android.view.View.VISIBLE
+                loadPhotos()
+            } else showNoAccess()
         }
     }
 
@@ -168,6 +199,12 @@ class MainActivity : Activity() {
         history.clear()
         marked.clear()
         showCurrentPhoto()
+        if (Build.VERSION.SDK_INT >= 34 && !hasFullPhotoAccess() && hasSomePhotoAccess()) {
+            accessButton.visibility = android.view.View.VISIBLE
+            accessButton.text = "Allow access to all photos (currently limited)"
+        } else {
+            accessButton.visibility = android.view.View.GONE
+        }
     }
 
     private fun showCurrentPhoto() {
@@ -361,6 +398,8 @@ class MainActivity : Activity() {
         emptyMessage.text = "Allow photo access to use Photo Swipe. You can change this in Android Settings."
         emptyMessage.visibility = android.view.View.VISIBLE
         photoView.visibility = android.view.View.INVISIBLE
+        accessButton.visibility = android.view.View.VISIBLE
+        accessButton.text = "Grant photo access"
     }
 
     private fun makeButton(label: String, action: () -> Unit) =
